@@ -681,9 +681,10 @@ export async function fetchTaishinDeposits(
       const balancePayload = await request(`${root}/web1/rb0101/query`, {
         account: account.accountNo,
       }).catch(skipNoPermission);
-      // Query-only members and securities settlement accounts are listed by
-      // RB0100 with a balance, but RB0101 answers EBF0015. Keep the account
-      // with the RB0100 balance and skip only its transaction details.
+      // Query-only members, securities settlement accounts and Richart
+      // accounts are listed by RB0100 with a balance, but RB0101 answers
+      // EBF0015. Keep the account with the RB0100 balance. RB0102 is a
+      // separate permission, so its details are still queried below.
       if (balancePayload === undefined) {
         addAccount(
           account.accountNo,
@@ -694,20 +695,25 @@ export async function fetchTaishinDeposits(
         console.log(
           JSON.stringify({ event: "taishin_deposit_overview_balance_used" }),
         );
-        continue;
+      } else {
+        const balance = checked(
+          z.object({
+            balance: moneySchema,
+            availbalance: moneySchema.nullish(),
+          }),
+          twdData(balancePayload),
+          "臺幣即時餘額",
+        );
+        addAccount(
+          account.accountNo,
+          "TWD",
+          account.accountTypeName,
+          amount(balance.balance),
+          balance.availbalance == null
+            ? undefined
+            : amount(balance.availbalance),
+        );
       }
-      const balance = checked(
-        z.object({ balance: moneySchema, availbalance: moneySchema.nullish() }),
-        twdData(balancePayload),
-        "臺幣即時餘額",
-      );
-      addAccount(
-        account.accountNo,
-        "TWD",
-        account.accountTypeName,
-        amount(balance.balance),
-        balance.availbalance == null ? undefined : amount(balance.availbalance),
-      );
       const fetchRows = async (
         from: string,
         to: string,
@@ -737,13 +743,18 @@ export async function fetchTaishinDeposits(
           ];
         }
       };
-      checkWindow(
-        normalizeTransactions(
-          await fetchRows(startDay, endDay),
-          account.accountNo,
-          "TWD",
-        ),
-      );
+      // Same as RB0802: an account whose details the member cannot query
+      // answers EBF0015. Keep its balance and skip only the details.
+      const rows = await fetchRows(startDay, endDay).catch(skipNoPermission);
+      if (rows === undefined) {
+        console.log(
+          JSON.stringify({
+            event: "taishin_deposit_detail_no_permission_skipped",
+          }),
+        );
+        continue;
+      }
+      checkWindow(normalizeTransactions(rows, account.accountNo, "TWD"));
     }
   }
 

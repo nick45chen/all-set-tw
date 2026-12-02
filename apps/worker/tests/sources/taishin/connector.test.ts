@@ -22,7 +22,11 @@ import {
   fxOverview,
 } from "./fixtures/bank-data";
 
-type Request = { path: string; body: Record<string, unknown> | string };
+type Request = {
+  path: string;
+  body: Record<string, unknown> | string;
+  timeoutMs?: number;
+};
 
 describe("台新登入前復原", () => {
   it("驗證碼截圖不可見時最多準備三次，耗盡前不辨識或送出登入", async () => {
@@ -682,16 +686,85 @@ describe("台新必要金融查詢", () => {
         (row) => row.accountId === twdAccountId,
       ),
     ).toMatchObject({ balance: 2000, availableBalance: undefined });
+    // RB0101 無權限只影響即時餘額；RB0102 是另一項權限，明細照常查
+    // （Richart 帳戶即是如此，#417）。
     expect(
-      overviewOnly.bankTransactions.some(
+      overviewOnly.bankTransactions.filter(
         (row) => row.accountId === twdAccountId,
       ),
-    ).toBe(false);
+    ).toHaveLength(3);
     expect(
       noPermission.evaluate.mock.calls.some(([, input]) =>
         input.path.endsWith("/web1/rb0102/query"),
       ),
+    ).toBe(true);
+
+    // 明細也回 EBF0015 時（例如證券交割戶）只略過該帳戶明細，
+    // 保留總覽餘額，其他帳戶與信用卡照常同步。
+    const detailNoPermission = responsePage((input) =>
+      input.path.endsWith("/web1/rb0101/query") ||
+      input.path.endsWith("/web1/rb0102/query")
+        ? { RESULT: "ERROR", ERRORMSG: "(EBF0015)無交易權限" }
+        : undefined,
+    );
+    const balanceOnly = await fetchTaishinBankData(
+      detailNoPermission.page,
+      () => {},
+      bankNow,
+    );
+    expect(
+      balanceOnly.bankAccounts.map((row) => [row.accountType, row.currency]),
+    ).toEqual([
+      ["savings", "TWD"],
+      ["savings", "USD"],
+      ["savings", "JPY"],
+      ["credit", "TWD"],
+    ]);
+    expect(
+      balanceOnly.bankBalanceSnapshots.find(
+        (row) => row.accountId === twdAccountId,
+      ),
+    ).toMatchObject({ balance: 2000, availableBalance: undefined });
+    expect(
+      balanceOnly.bankTransactions.some(
+        (row) => row.accountId === twdAccountId,
+      ),
     ).toBe(false);
+    expect(
+      balanceOnly.bankTransactions.some((row) => row.currency !== "TWD"),
+    ).toBe(true);
+
+    // 只有明細無權限時保留即時餘額，只略過明細。
+    const onlyDetailNoPermission = responsePage((input) =>
+      input.path.endsWith("/web1/rb0102/query")
+        ? { RESULT: "ERROR", ERRORMSG: "(EBF0015)無交易權限" }
+        : undefined,
+    );
+    const realtimeBalanceOnly = await fetchTaishinBankData(
+      onlyDetailNoPermission.page,
+      () => {},
+      bankNow,
+    );
+    expect(
+      realtimeBalanceOnly.bankTransactions.some(
+        (row) => row.accountId === twdAccountId,
+      ),
+    ).toBe(false);
+    expect(
+      realtimeBalanceOnly.bankBalanceSnapshots.find(
+        (row) => row.accountId === twdAccountId,
+      )?.balance,
+    ).toBeDefined();
+
+    // 明細的其他錯誤仍使整次同步失敗。
+    const detailOtherError = responsePage((input) =>
+      input.path.endsWith("/web1/rb0102/query")
+        ? { RESULT: "ERROR", ERRORMSG: "(EBF9999)系統異常" }
+        : undefined,
+    );
+    await expect(
+      fetchTaishinBankData(detailOtherError.page, () => {}, bankNow),
+    ).rejects.toThrow("(EBF9999)系統異常");
 
     // 外幣端點回 EBF0015 的實際外層格式未確認（#376 只有錯誤文字），
     // 餘額與明細各用一種外層，兩種都要視為無查詢權限。
@@ -771,6 +844,19 @@ describe("台新必要金融查詢", () => {
     expect(safeErrorMessage(otherError)).toContain(
       "rb0800 QueryRealtimeBalance 回傳錯誤：(EBF9999)系統異常",
     );
+  });
+
+  it("帳單查詢使用較長的逾時，其他選擇性查詢維持原逾時（#417）", async () => {
+    const page = responsePage(() => undefined);
+    await fetchTaishinBankData(page.page, () => {}, bankNow);
+    const timeoutOf = (suffix: string) =>
+      page.evaluate.mock.calls
+        .filter(([, input]) => input.path.endsWith(suffix))
+        .map(([, input]) => input.timeoutMs);
+    expect(timeoutOf("/rb0708rwd/init")).not.toHaveLength(0);
+    expect(new Set(timeoutOf("/rb0708rwd/init"))).toEqual(new Set([15_000]));
+    expect(timeoutOf("/rb0708rwd/doXTPA")).toEqual([4_000]);
+    expect(timeoutOf("/rb0760/getCardOverviewData")).toEqual([4_000]);
   });
 
   it("即時消費忙碌重試耗盡時整次失敗，不能以空清單成功", async () => {
